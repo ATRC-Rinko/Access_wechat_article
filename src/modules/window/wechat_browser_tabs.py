@@ -336,6 +336,14 @@ class UiaWechatBrowserTabAdapter:
         if not selected.is_active and not selected.tab_id.startswith("window:"):
             raise RuntimeError("拒绝关闭非活动文章标签，避免 Ctrl+W 关闭错误标签")
 
+        # 微信 4.x 把文章详情页渲染在公众号主页所在的同一个 mmui 窗口内，并不是
+        # 独立的浏览器标签。若直接发 Ctrl+W，微信会把焦点视为整个窗口而关闭/隐藏
+        # 主窗口。此时先点击文章页内容区，让微信把焦点落在当前文章页上，再发
+        # Ctrl+W，就只关闭当前文章页而不影响主窗口。
+        if int(selected.owner_handle) == int(home_window_handle):
+            self._click_article_page_then_ctrl_w(selected)
+            return
+
         # 关闭文章标签统一发给微信内置浏览器窗口，不再调用标签关闭按钮 Invoke、
         # UIA Click、中键点击或 WM_CLOSE，避免误触其它应用或关闭主页窗口。
         _activate_tab_control(selected.control)
@@ -343,6 +351,33 @@ class UiaWechatBrowserTabAdapter:
         if selected.tab_id.startswith("document:"):
             self._wait_until_document_title_changes(selected)
         return
+
+    def _click_article_page_then_ctrl_w(self, selected: BrowserTabInfo) -> None:
+        """4.x 同窗口文章页：先点击文章内容区，再 Ctrl+W 关闭当前页。
+
+        微信 4.x 中文章详情页与公众号主页共用同一个 mmui 主窗口，若焦点还停留在
+        主页而不落在文章页，Ctrl+W 会被当作关闭整个窗口。先真实点击文章页内容区
+        中心，让微信把「当前页」视为文章，再发 Ctrl+W 就只关闭文章页。
+        """
+        user32 = ctypes.windll.user32
+        # 先把微信窗口带到前台，确保真实点击命中。
+        _activate_keyboard_target(user32, int(selected.owner_handle), sleep=self._sleep)
+        rect = rect_to_tuple(getattr(selected, "rect", None))
+        if not _valid_rect(rect):
+            # 没有文章页坐标时退化为直接把窗口带到前台，不做破坏性 Ctrl+W。
+            return
+        click_x = (rect[0] + rect[2]) // 2
+        click_y = (rect[1] + rect[3]) // 2
+        user32.SetCursorPos(int(click_x), int(click_y))
+        self._sleep(0.05)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        self._sleep(0.05)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        self._sleep(0.15)
+        # 点击文章后焦点落在当前文章页，Ctrl+W 只关闭该页。
+        self._document_keyboard_closer(selected.owner_handle)
+        if selected.tab_id.startswith("document:"):
+            self._wait_until_document_title_changes(selected)
 
     def _require_close_owner_window(self, owner_handle: int) -> Any:
         owner = next(

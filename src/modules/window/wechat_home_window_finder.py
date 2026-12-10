@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterable
 import ctypes
 import platform
@@ -129,7 +130,11 @@ def enumerate_uia_windows(
     *,
     user32: Any | None = None,
 ) -> list[WindowInfo]:
-    """读取桌面顶层 UIA 窗口；异常窗口会被跳过。"""
+    """读取桌面顶层 UIA 窗口，并把顶层窗口内嵌的 Chromium 子窗口作为候选。
+
+    微信 4.x 把公众号页面放进主窗口的 Chrome_WidgetWin_0 子控件，
+    不再是独立的 WeChatAppEx 顶层窗口。
+    """
     if platform.system() != "Windows":
         return []
     if auto_module is None:
@@ -162,7 +167,71 @@ def enumerate_uia_windows(
                 control=control,
             )
         )
+
+        embedded = (
+            _first_chromium_descendant(control)
+            if _may_host_embedded_browser(control)
+            else None
+        )
+        if embedded is not None and not is_minimized:
+            embedded_rect = rect_to_tuple(
+                _safe_get(embedded, "BoundingRectangle", None)
+            )
+            windows.append(
+                WindowInfo(
+                    # 句柄沿用顶层窗口：激活与前台校验都按顶层窗口进行。
+                    handle=handle,
+                    title=str(_safe_get(embedded, "Name", "") or ""),
+                    class_name=str(_safe_get(embedded, "ClassName", "") or ""),
+                    process_name=_process_name(
+                        _safe_int(_safe_get(embedded, "ProcessId", 0))
+                    ),
+                    rect=embedded_rect,
+                    visible=True,
+                    is_minimized=False,
+                    control=embedded,
+                )
+            )
     return windows
+
+
+def _may_host_embedded_browser(control: Any) -> bool:
+    """只有微信 4.x 的主窗口外壳（mmui）才可能是 Chromium 子窗口的宿主。"""
+    class_name = str(_safe_get(control, "ClassName", "") or "").lower()
+    if "mmui" in class_name:
+        return True
+    process_name = _process_name(_safe_int(_safe_get(control, "ProcessId", 0))).lower()
+    return process_name == "weixin.exe"
+
+
+def _first_chromium_descendant(
+    control: Any,
+    *,
+    max_depth: int = 3,
+) -> Any | None:
+    """广度优先查找第一个可见的 Chromium 子控件。
+
+    微信 4.x 的 Chrome_WidgetWin_0 通常就是主窗口的直接子控件，
+    限制深度并提前返回，避免 UIA 全树遍历拖垮主页查找超时。
+    """
+    queue: deque[tuple[Any, int]] = deque([(control, 0)])
+    while queue:
+        node, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        try:
+            children = node.GetChildren()
+        except Exception:
+            children = []
+        for child in children or []:
+            class_name = str(_safe_get(child, "ClassName", "") or "")
+            if WECHAT_CHROME_CLASS_MARKER in class_name.lower():
+                if not bool(_safe_get(child, "IsOffscreen", False)):
+                    rect = rect_to_tuple(_safe_get(child, "BoundingRectangle", None))
+                    if rect[2] > rect[0] and rect[3] > rect[1]:
+                        return child
+            queue.append((child, depth + 1))
+    return None
 
 
 def rect_to_tuple(rect: Any) -> tuple[int, int, int, int]:

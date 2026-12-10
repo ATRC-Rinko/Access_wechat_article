@@ -25,6 +25,9 @@ INVALID_ACCOUNT_NAMES = frozenset(
         "展开",
         "今天",
         "昨天",
+        "关注",
+        "最近关注",
+        "最近更新",
     }
 )
 

@@ -116,6 +116,10 @@ class WechatHomeScroller:
             user32,
             home_handle=home_window.handle,
         )
+        # 微信 4.x 的 mmui 主页没有独立 Chromium 渲染子窗口（找不到
+        # Chrome_RenderWidgetHostHWND 时回退为 home_handle 自身），此时后台
+        # WM_MOUSEWHEEL 消息不生效，必须改用真实鼠标滚轮。
+        mmui_fallback = int(target_handle) == int(home_window.handle)
         x, y = _scroll_point(home_window, visible_targets)
         steps = (
             self._wheel_steps
@@ -123,6 +127,15 @@ class WechatHomeScroller:
             else max(1, int(wheel_steps))
         )
         wheel_delta = WHEEL_DELTA if normalized_direction == "up" else -WHEEL_DELTA
+
+        if mmui_fallback:
+            return self._real_mouse_wheel_scroll(
+                user32=user32,
+                x=x,
+                y=y,
+                wheel_delta=int(wheel_delta),
+                steps=steps,
+            )
 
         # Chromium 对一条大 delta 的后台滚轮消息处理不稳定，按标准滚轮刻度逐条发送。
         for index in range(steps):
@@ -144,6 +157,32 @@ class WechatHomeScroller:
 
         # 滚轮消息刚入队时给 Chromium 留出一次处理时间；滚动后不再恢复原前台窗口，
         # 避免日期定位连续滚动时在微信和用户窗口之间反复抢焦点。
+        if self._wheel_dispatch_settle_seconds > 0:
+            self._sleep(self._wheel_dispatch_settle_seconds)
+        return True
+
+    def _real_mouse_wheel_scroll(
+        self,
+        *,
+        user32: Any,
+        x: int,
+        y: int,
+        wheel_delta: int,
+        steps: int,
+    ) -> bool:
+        """用真实鼠标滚轮滚动 4.x 的 mmui 主页。
+
+        窗口需在前台（scroll 已在调用前 activate 并校验前台）。滚动后不恢复
+        原前台窗口，避免日期定位连续滚动时反复抢焦点。
+        """
+        try:
+            user32.SetCursorPos(int(x), int(y))
+        except Exception:
+            return False
+        for _ in range(steps):
+            user32.mouse_event(0x0800, 0, 0, int(wheel_delta), 0)
+            if self._wheel_message_interval_seconds > 0:
+                self._sleep(self._wheel_message_interval_seconds)
         if self._wheel_dispatch_settle_seconds > 0:
             self._sleep(self._wheel_dispatch_settle_seconds)
         return True

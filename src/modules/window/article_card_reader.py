@@ -302,7 +302,10 @@ def _tree_article_targets(
         raw_title = normalize_window_text(card.raw_title)
         title = display_article_title(raw_title)
         published_date = normalize_home_date_text(card.date_text)
-        click_x, click_y = _rect_center(card.metric_rect)
+        # 4.x 微信只有点文章标题（或卡片封面）才触发导航；点阅读指标/日期不响应，
+        # 所以优先把点击目标放在标题中心，标题不可用时才回退到阅读指标。
+        click_target = card.title_rect if _valid_rect(card.title_rect) else card.metric_rect
+        click_x, click_y = _rect_center(click_target)
         result.append(
             ArticleTarget(
                 account_name=account_name,

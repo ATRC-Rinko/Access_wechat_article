@@ -51,23 +51,30 @@ class ArticleClicker:
         click_x: int,
         click_y: int,
     ) -> ClickResult:
-        """向主页指定屏幕坐标发送一次后台点击，不移动系统鼠标。"""
+        """向微信主页的指定屏幕坐标发出一次点击。
 
+        微信 4.x 的 mmui 主页对 Win32 PostMessage 合成点击消息不响应，
+        因此改用真实鼠标点击（移动物理鼠标并触发 click），称为 real_mouse。
+        """
+        self._require_windows()
         try:
-            # 主页文章点击统一发给微信窗口/子窗口，不调用系统鼠标，避免抢占用户当前鼠标。
-            self._native_click(
+            _real_mouse_click_to_foreground(
                 int(home_window_handle),
                 int(click_x),
                 int(click_y),
             )
             return ClickResult(
-                method="win32_post_message",
+                method="real_mouse",
                 target_handle=int(home_window_handle),
                 click_x=int(click_x),
                 click_y=int(click_y),
             )
         except Exception as native_error:
-            raise RuntimeError(f"Win32 点击失败：{native_error}") from native_error
+            raise RuntimeError(f"真实鼠标点击失败：{native_error}") from native_error
+
+    def _require_windows(self) -> None:
+        if platform.system() != "Windows":
+            raise OSError("点击仅支持 Windows")
 
 
 class _Point(ctypes.Structure):
@@ -101,6 +108,46 @@ def _post_message_click(hwnd: int, screen_x: int, screen_y: int) -> None:
         raise RuntimeError("发送鼠标释放消息失败")
     # Chromium 会异步处理合成鼠标消息，短暂等待可避免标题轮询先于导航开始。
     time.sleep(0.25)
+
+
+def _real_mouse_click_to_foreground(
+    hwnd: int,
+    screen_x: int,
+    screen_y: int,
+) -> None:
+    """先将微信主页带到前台，再把物理鼠标移到坐标并真实点击。
+
+    微信 4.x 的 mmui 主页对后台 PostMessage 点击不响应，只能真实移动
+    鼠标触发。调用方应确认前台抢占可接受（独立采集机器上无用户输入冲突）。
+    """
+    if platform.system() != "Windows":
+        raise OSError("真实鼠标点击仅支持 Windows")
+    if hwnd <= 0:
+        raise ValueError("点击目标 hwnd 不能为空")
+    user32 = ctypes.windll.user32
+    _activate_window(user32, int(hwnd))
+    # UIA 给的是物理坐标，DPI=100% 时与屏幕坐标一致。
+    user32.SetCursorPos(int(screen_x), int(screen_y))
+    time.sleep(0.05)
+    user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+    time.sleep(0.05)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+    time.sleep(0.1)
+
+
+def _activate_window(user32: Any, handle: int) -> None:
+    """激活窗口到前台，供真实鼠标点击命中。"""
+    for method in ("ShowWindow", "BringWindowToTop", "SetForegroundWindow"):
+        fn = getattr(user32, method, None)
+        if callable(fn):
+            try:
+                if method == "ShowWindow":
+                    fn(int(handle), 9)  # SW_RESTORE
+                else:
+                    fn(int(handle))
+            except Exception:
+                pass
+    time.sleep(0.05)
 
 
 def _resolve_click_message_target(user32: Any, home_hwnd: int, point: _Point) -> int:
