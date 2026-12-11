@@ -336,48 +336,16 @@ class UiaWechatBrowserTabAdapter:
         if not selected.is_active and not selected.tab_id.startswith("window:"):
             raise RuntimeError("拒绝关闭非活动文章标签，避免 Ctrl+W 关闭错误标签")
 
-        # 微信 4.x 把文章详情页渲染在公众号主页所在的同一个 mmui 窗口内，并不是
-        # 独立的浏览器标签。若直接发 Ctrl+W，微信会把焦点视为整个窗口而关闭/隐藏
-        # 主窗口。此时先点击文章页内容区，让微信把焦点落在当前文章页上，再发
-        # Ctrl+W，就只关闭当前文章页而不影响主窗口。
-        if int(selected.owner_handle) == int(home_window_handle):
-            self._click_article_page_then_ctrl_w(selected)
-            return
-
         # 关闭文章标签统一发给微信内置浏览器窗口，不再调用标签关闭按钮 Invoke、
         # UIA Click、中键点击或 WM_CLOSE，避免误触其它应用或关闭主页窗口。
+        # 微信 4.x 中文章标签虽与主页同处一个 mmui 窗口，但 _activate_keyboard_target
+        # 会先把微信内置浏览器带到前台，再 SendInput 真实 Ctrl+W，可正常关闭文章标签
+        # 并回到公众号主页（实测有效）。
         _activate_tab_control(selected.control)
         self._document_keyboard_closer(selected.owner_handle)
         if selected.tab_id.startswith("document:"):
             self._wait_until_document_title_changes(selected)
         return
-
-    def _click_article_page_then_ctrl_w(self, selected: BrowserTabInfo) -> None:
-        """4.x 同窗口文章页：先点击文章内容区，再 Ctrl+W 关闭当前页。
-
-        微信 4.x 中文章详情页与公众号主页共用同一个 mmui 主窗口，若焦点还停留在
-        主页而不落在文章页，Ctrl+W 会被当作关闭整个窗口。先真实点击文章页内容区
-        中心，让微信把「当前页」视为文章，再发 Ctrl+W 就只关闭文章页。
-        """
-        user32 = ctypes.windll.user32
-        # 先把微信窗口带到前台，确保真实点击命中。
-        _activate_keyboard_target(user32, int(selected.owner_handle), sleep=self._sleep)
-        rect = rect_to_tuple(getattr(selected, "rect", None))
-        if not _valid_rect(rect):
-            # 没有文章页坐标时退化为直接把窗口带到前台，不做破坏性 Ctrl+W。
-            return
-        click_x = (rect[0] + rect[2]) // 2
-        click_y = (rect[1] + rect[3]) // 2
-        user32.SetCursorPos(int(click_x), int(click_y))
-        self._sleep(0.05)
-        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
-        self._sleep(0.05)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
-        self._sleep(0.15)
-        # 点击文章后焦点落在当前文章页，Ctrl+W 只关闭该页。
-        self._document_keyboard_closer(selected.owner_handle)
-        if selected.tab_id.startswith("document:"):
-            self._wait_until_document_title_changes(selected)
 
     def _require_close_owner_window(self, owner_handle: int) -> Any:
         owner = next(
@@ -733,6 +701,16 @@ def _send_ctrl_w_to_foreground(
     if not _foreground_belongs_to_handle(user32, hwnd):
         raise RuntimeError("无法激活文章所属微信内置浏览器窗口，已取消 Ctrl+W 发送")
 
+    # 只有键盘焦点落在内嵌浏览器里，Ctrl+W 才是“关闭当前标签”；
+    # 否则按键会打到微信主窗口上，可能把整个窗口关掉。
+    if not _focus_inside_chromium(user32, hwnd):
+        _focus_browser_document(hwnd)
+        sleep(0.15)
+    if not _focus_inside_chromium(user32, hwnd):
+        raise RuntimeError(
+            "文章页没有拿到键盘焦点，已取消 Ctrl+W 发送（避免关闭微信主窗口）"
+        )
+
     inputs = (_INPUT * 4)(
         _keyboard_input(VK_CONTROL, 0),
         _keyboard_input(VK_W, 0),
@@ -746,6 +724,92 @@ def _send_ctrl_w_to_foreground(
             "发送 Ctrl+W 真实键盘输入失败："
             f"SendInput={sent}/{len(inputs)}; GetLastError={last_error}"
         )
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def _foreground_focus_handle(user32: Any) -> int:
+    """取前台窗口线程当前的键盘焦点 HWND。"""
+    try:
+        foreground = int(user32.GetForegroundWindow() or 0)
+        if foreground <= 0:
+            return 0
+        thread_id = int(user32.GetWindowThreadProcessId(foreground, None) or 0)
+        if thread_id <= 0:
+            return 0
+        info = _GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if not user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            return 0
+        return int(info.hwndFocus or 0)
+    except Exception:
+        return 0
+
+
+def _window_class_name(user32: Any, hwnd: int) -> str:
+    try:
+        buffer = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(int(hwnd), buffer, 256)
+        return buffer.value
+    except Exception:
+        return ""
+
+
+def _is_chromium_window(user32: Any, hwnd: int) -> bool:
+    return WECHAT_CHROME_CLASS_MARKER in _window_class_name(user32, hwnd).lower()
+
+
+def _focus_inside_chromium(user32: Any, root_handle: int) -> bool:
+    """焦点窗口必须位于内嵌 Chromium 子树内。"""
+    focus = _foreground_focus_handle(user32)
+    if focus <= 0:
+        return False
+    if _is_chromium_window(user32, focus):
+        return True
+    # 焦点可能是 Chromium 的子窗口（如渲染子窗口），沿父链找到浏览器壳。
+    current = focus
+    for _ in range(8):
+        if current == int(root_handle) or current <= 0:
+            return False
+        current = int(user32.GetParent(current) or 0)
+        if current > 0 and _is_chromium_window(user32, current):
+            return True
+    return False
+
+
+def _focus_browser_document(root_handle: int) -> bool:
+    """用 UIA 把键盘焦点放到文章页文档上，不移动鼠标。"""
+    try:
+        import uiautomation as auto
+    except Exception:
+        return False
+    try:
+        from src.modules.window.wechat_document_reader import (
+            find_wechat_document_control,
+        )
+
+        root_control = auto.ControlFromHandle(int(root_handle))
+        if root_control is None:
+            return False
+        document = find_wechat_document_control(root_control)
+        if document is None:
+            return False
+        document.SetFocus()
+        return True
+    except Exception:
+        return False
 
 
 def _keyboard_input(vk: int, flags: int) -> _INPUT:
