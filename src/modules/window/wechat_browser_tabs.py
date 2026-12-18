@@ -834,8 +834,10 @@ def _activate_keyboard_target(
     sleep: Callable[[float], None],
 ) -> None:
     # Ctrl+W 是前台快捷键，必须先让微信内置浏览器成为键盘输入目标。
+    # 仅在最小化时还原，避免把已最大化窗口缩成小窗口。
     try:
-        user32.ShowWindow(int(handle), SW_RESTORE)
+        if bool(user32.IsIconic(int(handle))):
+            user32.ShowWindow(int(handle), SW_RESTORE)
     except Exception:
         pass
     try:

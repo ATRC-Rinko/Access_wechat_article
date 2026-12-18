@@ -136,15 +136,22 @@ def _real_mouse_click_to_foreground(
 
 
 def _activate_window(user32: Any, handle: int) -> None:
-    """激活窗口到前台，供真实鼠标点击命中。"""
-    for method in ("ShowWindow", "BringWindowToTop", "SetForegroundWindow"):
+    """激活窗口到前台，供真实鼠标点击命中。
+
+    仅在窗口最小化时才 SW_RESTORE；已最大化或正常显示时不动窗口大小。
+    否则 SW_RESTORE 会把最大化窗口还原成小窗口，导致点击坐标错位、
+    点击落空（表现为“未检测到已打开的文章标签”）。
+    """
+    try:
+        if bool(user32.IsIconic(int(handle))):
+            user32.ShowWindow(int(handle), 9)  # SW_RESTORE
+    except Exception:
+        pass
+    for method in ("BringWindowToTop", "SetForegroundWindow"):
         fn = getattr(user32, method, None)
         if callable(fn):
             try:
-                if method == "ShowWindow":
-                    fn(int(handle), 9)  # SW_RESTORE
-                else:
-                    fn(int(handle))
+                fn(int(handle))
             except Exception:
                 pass
     time.sleep(0.05)

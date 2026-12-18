@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from src.modules.window.home_window_activation import WindowsHomeWindowGuard
@@ -21,20 +22,58 @@ class FollowPageNotOpenError(RuntimeError):
 
 
 def wechat_root_control() -> Any | None:
-    """返回微信 4.x 的 mmui 主窗口 UIA 控件。"""
+    """返回微信 4.x 主窗口 UIA 控件。
+
+    兼容两种外壳：旧版顶层类名含 ``mmui``；新版（Qt 重写）顶层是
+    ``Qt51514QWindowIcon``（进程 Weixin.exe），内嵌 ``Chrome_WidgetWin_0``
+    浏览器子窗口。只要顶层进程是 Weixin.exe 且子树里有 Chromium 内嵌控件，
+    就视为微信主窗口。
+    """
     try:
         import uiautomation as auto
     except Exception:
         return None
     try:
         root = auto.GetRootControl()
-        for control in root.GetChildren() or []:
-            class_name = str(getattr(control, "ClassName", "") or "").lower()
-            if "mmui" in class_name:
-                return control
+        controls = root.GetChildren() or []
     except Exception:
         return None
-    return None
+    qt_shell: Any | None = None
+    for control in controls:
+        class_name = str(getattr(control, "ClassName", "") or "").lower()
+        if "mmui" in class_name:
+            return control
+        if qt_shell is None and _is_weixin_shell(control):
+            qt_shell = control
+    return qt_shell
+
+
+def _is_weixin_shell(control: Any) -> bool:
+    """判断顶层控件是否为微信主窗口（Weixin.exe 且含 Chromium 内嵌子窗口）。"""
+    try:
+        import psutil
+
+        process_name = Path(str(psutil.Process(int(getattr(control, "ProcessId", 0))).name())).name
+    except Exception:
+        return False
+    if process_name.strip().lower() != "weixin.exe":
+        return False
+    return _has_chromium_descendant(control)
+
+
+def _has_chromium_descendant(control: Any, max_depth: int = 3) -> bool:
+    """广度优先判断子树（有限深度）中是否存在 Chrome_WidgetWin 控件。"""
+    queue: list[tuple[Any, int]] = [(control, 0)]
+    while queue:
+        node, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        for child in _safe_children(node):
+            class_name = str(getattr(child, "ClassName", "") or "").lower()
+            if "chrome_widgetwin" in class_name:
+                return True
+            queue.append((child, depth + 1))
+    return False
 
 
 def find_follow_account_card(
