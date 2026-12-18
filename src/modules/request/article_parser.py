@@ -31,6 +31,21 @@ def extract_html_comment_count(html_text: str) -> int | None:
     return _first_metric(str(html_text or ""), METRIC_KEYS["comment_count"])
 
 
+def extract_article_body_text(html_text: str) -> str:
+    """提取 js_content 正文的纯文本；无正文容器时返回空串。
+
+    只做只读解析，供达梦详情表 CONTENT_TEXT 使用，不影响文章解析结果。
+    """
+    probe = _ArticleBodyProbe()
+    try:
+        probe.feed(str(html_text or ""))
+        probe.close()
+    except Exception:
+        return ""
+    text = html_module.unescape("".join(probe.text_parts))
+    return re.sub(r"\s+", " ", text).strip()
+
+
 class WechatArticleParser:
     """从微信文章 HTML 提取结构化字段，并在覆盖前完成必要校验。"""
 
@@ -77,6 +92,8 @@ class WechatArticleParser:
             article_link=article_link,
             article_short_link=article_short_link,
             ip_location=_extract_ip_location(source) or None,
+            cover_image_url=_extract_cover_image_url(source),
+            author=_extract_author(source),
             **metrics,
         )
 
@@ -185,6 +202,33 @@ def _extract_account_name(source: str) -> str:
     return value
 
 
+_AUTHOR_JUNK_VALUES = frozenset({"author", "undefined", "null", "none", "false"})
+
+
+def _extract_author(source: str) -> str:
+    """提取文章作者；缺失时返回空串，绝不因此判定解析失败。
+
+    常见来源（按可信度）：页面内联 JS 变量、og:article:author 元信息、
+    #js_author_name 展示节点。同一公众号文章作者可能与账号名相同（原创账号），
+    这里如实保存页面值，不做去重。
+    """
+    value = _first_text(
+        source,
+        (
+            r"\bvar\s+author\s*=\s*['\"](?P<value>.*?)['\"]\s*(?:;|$)",
+            r"\bwindow\.author\s*=\s*['\"](?P<value>.*?)['\"]\s*(?:;|$)",
+            r"(?i)<meta[^>]+property=['\"]og:article:author['\"][^>]+content=['\"](?P<value>.*?)['\"]",
+            r"(?i)<meta[^>]+content=['\"](?P<value>.*?)['\"][^>]+property=['\"]og:article:author['\"]",
+            r"(?is)<[^>]+id=['\"]js_author_name['\"][^>]*>(?P<value>.*?)</[^>]+>",
+            r"(?is)<[^>]+id=['\"]js_name['\"][^>]*>(?P<value>.*?)</[^>]+>",
+            r"\bauthor_name\s*[:=]\s*['\"](?P<value>.*?)['\"]",
+        ),
+    )
+    if value.lower() in _AUTHOR_JUNK_VALUES:
+        return ""
+    return value
+
+
 def _extract_title(source: str) -> str:
     return _first_text(
         source,
@@ -286,6 +330,21 @@ def _first_valid_article_link(
             continue
         return link
     return ""
+
+
+def _extract_cover_image_url(source: str) -> str:
+    """提取文章封面图（og:image）地址。
+
+    公众号主页文章卡片显示的封面图，与文章页面 `<meta property="og:image">`
+    指向的是同一张图；因此从文章 HTML 读取即可，无需解析卡片像素。
+    """
+    return _first_text(
+        source,
+        (
+            r"(?i)<meta[^>]+property=['\"]og:image['\"][^>]+content=['\"](?P<value>.*?)['\"]",
+            r"(?i)<meta[^>]+content=['\"](?P<value>.*?)['\"][^>]+property=['\"]og:image['\"]",
+        ),
+    )
 
 
 def _extract_ip_location(source: str) -> str:

@@ -26,10 +26,10 @@ vue-project/cypress/videos/
 vue-project/cypress/screenshots/
 # 数据存储目录
 storages/
-# 运行时数据目录：保留 data/custom.yaml 和版本化建表 SQL，数据库、日志和临时文件不纳入版本管理
+# 运行时数据目录：版本化建表 SQL 入库；custom.yaml 含本地配置与凭据，仅保留在本地
 data/*
 !data/
-!data/custom.yaml
+data/custom.yaml
 !data/sql/
 data/sql/*
 !data/sql/create_script/
@@ -288,3 +288,9 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.toptal.com/developers/gitignore/api/windows,visualstudiocode,python
+
+### Project runtime outputs ###
+.collected_latest/
+.tmp_*.png
+
+data/custom.yaml

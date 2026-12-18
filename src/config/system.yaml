@@ -20,6 +20,18 @@ basic_settings:
     data_schema_version: v2.1  # 数据库结构版本；程序会使用 data/sql/create_script/create_awa_v2_1.sql 初始化。
     db_dir: data/sql  # SQLite 数据库所在目录；文件名由结构版本自动生成。
 
+  # 达梦元数据双写：采集成功后额外同步到共享库 CMS_ODB_DEV 的 AWA_ 表。
+  # 模板默认关闭且不含真实凭据；实际服务器/账号密码请写入 data/custom.yaml。
+  dameng_settings:
+    enabled: false  # 是否启用达梦双写；关闭时主流程不受任何影响。
+    server: ""  # 达梦服务器地址。
+    port: 9352  # 达梦服务器端口。
+    user: ""  # 达梦登录用户（共享库建议使用 CMS_ODB_DEV）。
+    password: ""  # 达梦登录密码；只从 YAML 读取，不使用环境变量。
+    schema: CMS_ODB_DEV  # 目标模式名；只允许在该模式下创建 AWA_ 前缀新表。
+    init_schema: true  # 启动时是否自动补建 AWA_ 三表（幂等，缺表才建）。
+    connect_timeout_seconds: 5.0  # 单次建立达梦连接的最长等待秒数。
+
   # 代理基础设置：MITM 监听地址、证书目录和系统代理开关。
   proxy_settings:
     host: 127.0.0.1  # MITM 监听地址。

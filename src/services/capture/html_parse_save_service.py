@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 import shutil
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from src.domain.enums import ErrorCode, TaskStatus
 from src.domain.models import (
@@ -22,7 +23,11 @@ from src.modules.request.article_html_requester import (
     ArticleHtmlRequester,
     PreparedArticleHtml,
 )
-from src.modules.request.article_parser import ArticleParseError, WechatArticleParser
+from src.modules.request.article_parser import (
+    ArticleParseError,
+    WechatArticleParser,
+    extract_article_body_text,
+)
 from src.services.archive.resource_commit_service import ResourceCommitService
 from src.services.runtime.database_write_coordinator import DatabaseWriteCoordinator
 from src.storage.repositories.account_repository import AccountRepository
@@ -31,6 +36,7 @@ from src.storage.repositories.fetch_history_repository import (
     FetchHistoryRepository,
     FetchHistoryWrite,
 )
+from src.storage.dameng.mirror import DamengHistoryRecord
 from src.storage.sqlite.connection import sqlite_connection
 
 
@@ -74,6 +80,7 @@ class HtmlParseSaveService:
         manifest_builder: ResourceManifestBuilder | None = None,
         commit_service: ResourceCommitService | None = None,
         write_coordinator: DatabaseWriteCoordinator | None = None,
+        metadata_mirror: Any | None = None,
         now: Callable[[], datetime] = datetime.now,
     ) -> None:
         self._requester = requester or ArticleHtmlRequester()
@@ -82,6 +89,9 @@ class HtmlParseSaveService:
         self._commit_service = commit_service or ResourceCommitService(
             write_coordinator=write_coordinator,
         )
+        # 达梦双写器由装配层注入；None 时不产生任何额外写入。
+        self._metadata_mirror = metadata_mirror
+        self._logger = logging.getLogger("awa.dameng")
         self._now = now
 
     def save(
@@ -201,6 +211,32 @@ class HtmlParseSaveService:
                 resource_paths=MAIN_RESOURCE_PATHS,
                 database_operation=database_operation,
             )
+            # 本地 SQLite 事务已提交后再做达梦双写；异常只在内部告警，不影响返回。
+            self._mirror_capture_safely(
+                target=target,
+                detail=detail,
+                content_html=prepared.html,
+                content_text=extract_article_body_text(prepared.html),
+                article=ArticleIndexWrite(
+                    account_id=account_id,
+                    article_title=detail.article_title,
+                    published_article_time=detail.published_article_time,
+                    article_link=sqlite_article_link,
+                    archive_dir=archive_path.relative_archive_dir,
+                    resource_manifest=manifest,
+                    collected_time=collected_text,
+                ),
+                history=DamengHistoryRecord.success(
+                    target_account_name=target.account_name,
+                    target_title=target.title,
+                    target_link=sqlite_article_link,
+                    resource_manifest=manifest,
+                    started_time=_format_time(attempt_started_at),
+                    finished_time=collected_text,
+                    duration_seconds=safe_duration,
+                    output_dir=archive_path.relative_archive_dir,
+                ),
+            )
             return ServiceResult.success(
                 ArticleSaveData(
                     article_id=article_id,
@@ -220,6 +256,36 @@ class HtmlParseSaveService:
                 ErrorCode.SAVE_FAILED,
                 f"文章资源保存失败：{type(exc).__name__}: {exc}",
                 duration_seconds=safe_duration,
+            )
+
+    def _mirror_capture_safely(
+        self,
+        *,
+        target: ArticleTarget,
+        detail: Any,
+        article: ArticleIndexWrite,
+        history: DamengHistoryRecord,
+        content_html: str = "",
+        content_text: str = "",
+    ) -> None:
+        """达梦双写成功路径；任何异常都不允许冒泡到采集主链。"""
+        if self._metadata_mirror is None:
+            return
+        try:
+            self._metadata_mirror.mirror_capture(
+                account_name=detail.account_name,
+                detail=detail,
+                article=article,
+                history=history,
+                content_html=content_html,
+                content_text=content_text,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "达梦双写失败（不影响本地主库，文章：%s）：%s: %s",
+                target.title,
+                type(exc).__name__,
+                exc,
             )
 
     @staticmethod

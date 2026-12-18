@@ -4,6 +4,7 @@ from src.app.main_orchestrator import (
     ApplicationRuntime,
     build_application_runtime,
     create_capture_task_manager,
+    create_metadata_mirror,
     load_application_runtime,
 )
 
@@ -11,5 +12,6 @@ __all__ = [
     "ApplicationRuntime",
     "build_application_runtime",
     "create_capture_task_manager",
+    "create_metadata_mirror",
     "load_application_runtime",
 ]

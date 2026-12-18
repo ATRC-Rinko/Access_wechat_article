@@ -84,6 +84,7 @@ class InitialContentStorageHueyService:
         database_path: str | Path,
         html_save: Any | None = None,
         write_coordinator: DatabaseWriteCoordinator | None = None,
+        metadata_mirror: Any | None = None,
         runner: Callable[..., dict[str, Any]] | None = None,
         lookup_service: CollectedArticleLookupService | None = None,
         session_id: str | None = None,
@@ -110,6 +111,7 @@ class InitialContentStorageHueyService:
         self._write_coordinator = write_coordinator or DatabaseWriteCoordinator()
         self._html_save = html_save or HtmlParseSaveService(
             write_coordinator=self._write_coordinator,
+            metadata_mirror=metadata_mirror,
             now=now,
         )
         self._runner = runner

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import importlib.metadata
 import json
+import logging
 from pathlib import Path
 import platform
 import re
@@ -29,7 +30,13 @@ from src.app.main_orchestrator import (
     ApplicationRuntime,
     build_application_runtime,
     create_capture_task_manager,
+    create_metadata_mirror,
     load_application_runtime,
+)
+from src.app.collection_job_service import (
+    CollectionJobConflictError,
+    CollectionJobRequest,
+    CollectionJobService,
 )
 from src.config.config_loader import build_app_config, load_config_mapping
 from src.domain.enums import TaskStatus
@@ -134,6 +141,7 @@ class DevBackendContext:
     health_check_lock: Any = field(default_factory=Lock, repr=False)
     startup_self_check_lock: Any = field(default_factory=Lock, repr=False)
     offline_cache_service: Any | None = None
+    collection_job_service: Any | None = None
 
     def append_log(
         self,
@@ -246,6 +254,29 @@ class HealthCheckPayload(BaseModel):
     target: str
 
 
+class CollectionStartPayload(BaseModel):
+    """采集作业启动请求；``search`` 兼容布尔与 "auto"/"force"/"off" 字符串。"""
+
+    mode: str
+    accountName: str
+    count: int = 1
+    titleKeyword: str = ""
+    startDate: str | None = None
+    endDate: str | None = None
+    sinceDate: str | None = None
+    search: bool | str | None = None
+    collectComments: bool = False
+    skipCollectedRecords: bool = False
+    # mode 合法性、账号非空等业务校验在路由内转为 ``CollectionJobRequest``
+    # 时完成，非法参数统一返回 400（而非 pydantic 的 422）。
+
+
+class CollectionStopPayload(BaseModel):
+    """采集作业停止请求；缺省停止当前作业。"""
+
+    jobId: str | None = None
+
+
 class WindowDiagnosticPayload(BaseModel):
     action: str
     # 仅覆盖本次“滚动页面”诊断，不写回运行配置或 YAML。
@@ -356,6 +387,14 @@ def create_dev_backend(
     # Huey 的 SQLite 队列只保存当前进程运行态任务，启动时清理旧队列，
     # 并放在 data/runtime/huey，避免被“清理缓存”误删 data/tmp 时破坏。
     reset_runtime_huey_queue_dir(runtime.config.storage.temp_dir)
+    # 达梦双写器：runtime 已按配置装配；缺失时这里兜底装配，失败只告警。
+    metadata_mirror = getattr(runtime, "metadata_mirror", None)
+    if metadata_mirror is None:
+        metadata_mirror = create_metadata_mirror(
+            runtime.config,
+            config_service=runtime.config_service,
+            project_root=root,
+        )
     # 诊断工具和主服务使用独立的详情队列；两者仍通过服务内部的进程级
     # foreground lease 互斥接管主页和全局代理。
     initial_content_service = InitialContentStorageHueyService(
@@ -364,6 +403,7 @@ def create_dev_backend(
         window_factory=runtime.window_factory,
         capture_factory=runtime.capture_factory,
         database_path=db_path,
+        metadata_mirror=metadata_mirror,
         worker_count=1,
     )
     main_flow_foreground_service = InitialContentStorageHueyService(
@@ -373,6 +413,7 @@ def create_dev_backend(
         capture_factory=runtime.capture_factory,
         database_path=db_path,
         write_coordinator=runtime.database_write_coordinator,
+        metadata_mirror=metadata_mirror,
         worker_count=1,
         job_prefix="main-flow-foreground",
         queue_name="main-flow-foreground",
@@ -388,6 +429,7 @@ def create_dev_backend(
         capture_factory=runtime.capture_factory,
         database_path=db_path,
         write_coordinator=runtime.database_write_coordinator,
+        metadata_mirror=metadata_mirror,
         worker_count=2,
         job_prefix="main-flow-detail",
         queue_name="main-flow-detail",
@@ -498,6 +540,12 @@ def create_dev_backend(
             max_scroll_seconds=runtime.config.offline_cache.max_scroll_seconds,
             resource_timeout_seconds=runtime.config.offline_cache.resource_timeout_seconds,
             write_coordinator=runtime.database_write_coordinator,
+        ),
+        # 采集作业服务只在真正启动作业时才惰性装配 API 运行时，
+        # 这里只传 project_root，避免重复初始化数据库/运行时。
+        collection_job_service=CollectionJobService(
+            api_factory=lambda: _build_collection_api(root),
+            logger=logging.getLogger("awa.collection"),
         ),
     )
     backend.append_log(
@@ -686,6 +734,94 @@ def create_backend_app(backend: DevBackendContext) -> FastAPI:
     @app.get("/api/task/status")
     def get_task_status() -> dict[str, Any]:
         return _current_task_payload(backend)
+
+    @app.post("/api/collection/start")
+    def start_collection(payload: CollectionStartPayload):
+        service = backend.collection_job_service
+        if service is None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "status": "unavailable",
+                    "message": "采集作业服务未装配。",
+                },
+                status_code=503,
+            )
+        try:
+            request = _collection_job_request(payload)
+            snapshot = service.start(request)
+        except CollectionJobConflictError as exc:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "status": "conflict",
+                    "message": str(exc),
+                    "ownerJobId": exc.owner_job_id,
+                },
+                status_code=409,
+            )
+        except (ValueError, TypeError) as exc:
+            return JSONResponse(
+                {"ok": False, "status": "invalid-request", "message": str(exc)},
+                status_code=400,
+            )
+        except Exception as exc:
+            backend.append_log(
+                "ERROR",
+                f"启动采集作业失败：{exc}",
+                source="collection-api",
+                summary=True,
+                exception=exc,
+            )
+            return JSONResponse(
+                {"ok": False, "status": "failed", "message": str(exc)},
+                status_code=400,
+            )
+        return _collection_job_payload(snapshot)
+
+    @app.get("/api/collection/status")
+    def get_collection_status(jobId: str | None = None) -> dict[str, Any]:
+        service = backend.collection_job_service
+        if service is None:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "message": "采集作业服务未装配。",
+            }
+        if jobId:
+            try:
+                snapshot = service.get(jobId)
+            except KeyError:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "status": "missing",
+                        "jobId": jobId,
+                        "message": "采集作业不存在。",
+                    },
+                    status_code=404,
+                )
+            return _collection_job_payload(snapshot)
+        snapshot = service.current()
+        if snapshot is None:
+            return _idle_collection_payload()
+        return _collection_job_payload(snapshot)
+
+    @app.post("/api/collection/stop")
+    def stop_collection(payload: CollectionStopPayload | None = None) -> dict[str, Any]:
+        service = backend.collection_job_service
+        if service is None:
+            return {"ok": False, "stopped": False, "message": "采集作业服务未装配。"}
+        job_id = (payload.jobId if payload is not None else None) or None
+        stopped = bool(service.stop(job_id))
+        if not stopped:
+            backend.append_log(
+                "WARN",
+                "当前采集作业已结束或不存在，无法停止",
+                source="collection-api",
+                summary=True,
+            )
+        return {"ok": True, "stopped": stopped}
 
     @app.get("/api/runtime/hardware")
     def get_runtime_hardware() -> dict[str, Any]:
@@ -1154,6 +1290,12 @@ def shutdown_backend(backend: DevBackendContext) -> None:
             backend.append_log("INFO", "后端退出，已停止离线缓存子进程。")
         except Exception as exc:
             backend.append_log("ERROR", f"离线缓存子进程停止失败：{exc}")
+    if backend.collection_job_service is not None:
+        try:
+            backend.collection_job_service.stop()
+            backend.append_log("INFO", "后端退出，已发送采集作业取消请求。")
+        except Exception as exc:
+            backend.append_log("ERROR", f"采集作业停止请求失败：{exc}")
     if backend.diagnostic_mitm_listener is not None:
         try:
             backend.diagnostic_mitm_listener.stop()
@@ -1296,6 +1438,63 @@ def _idle_task_payload(backend: DevBackendContext) -> dict[str, Any]:
         "status": "idle",
         "message": "当前没有运行中的采集任务。",
         **_runtime_status_fields(backend),
+    }
+
+
+def _build_collection_api(project_root: Path) -> Any:
+    """惰性构造采集 API；HTTP 层只依赖作业服务，不直接编排导航。"""
+    from src.app.collection_api import ArticleCollectionApi
+
+    return ArticleCollectionApi(project_root=project_root)
+
+
+def _collection_search_value(value: Any) -> bool | None:
+    """把请求中的 ``search`` 统一映射为 API 的 None/True/False。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    mapping = {"auto": None, "force": True, "on": True, "off": False}
+    if text in mapping:
+        return mapping[text]
+    if text in {"true", "false"}:
+        return text == "true"
+    raise ValueError(f"不支持的 search 取值：{value!r}（可选 auto/force/off）")
+
+
+def _collection_job_request(payload: CollectionStartPayload) -> CollectionJobRequest:
+    """把 HTTP 请求体转换为领域作业请求。"""
+    return CollectionJobRequest(
+        mode=payload.mode,
+        account_name=payload.accountName,
+        count=payload.count,
+        title_keyword=payload.titleKeyword,
+        start_date=payload.startDate,
+        end_date=payload.endDate,
+        since_date=payload.sinceDate,
+        search=_collection_search_value(payload.search),
+        collect_comments=bool(payload.collectComments),
+        skip_collected_records=bool(payload.skipCollectedRecords),
+    )
+
+
+def _collection_job_payload(snapshot: Any) -> dict[str, Any]:
+    """采集作业快照转前端协议；已由 ``to_payload`` 输出 camelCase。"""
+    return snapshot.to_payload()
+
+
+def _idle_collection_payload() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "status": "idle",
+        "jobId": "",
+        "message": "当前没有采集作业。",
+        "mode": "",
+        "accountName": "",
+        "result": None,
+        "startedAt": "",
+        "finishedAt": None,
     }
 
 
@@ -2580,6 +2779,7 @@ def _replace_runtime_config(backend: DevBackendContext, config: Any) -> None:
         backend.runtime = build_application_runtime(
             config_service=config_service,
             config=config,
+            project_root=backend.project_root,
         )
         if backend.active_task_id is None:
             backend.task_manager = create_capture_task_manager(

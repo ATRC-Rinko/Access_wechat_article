@@ -93,6 +93,20 @@ class OfflineCacheConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DamengConfig:
+    """达梦（DM）元数据双写配置；凭证只来自 YAML，不读环境变量。"""
+
+    enabled: bool
+    server: str
+    port: int
+    user: str
+    password: str
+    schema: str = "CMS_ODB_DEV"
+    init_schema: bool = True
+    connect_timeout_seconds: float = 5.0
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeConfig:
     log_level: str
     auto_clean_temp_files: bool
@@ -111,3 +125,4 @@ class AppConfig:
     comment: CommentConfig
     offline_cache: OfflineCacheConfig
     runtime: RuntimeConfig
+    dameng: DamengConfig

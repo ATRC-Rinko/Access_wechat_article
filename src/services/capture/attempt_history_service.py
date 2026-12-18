@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from pathlib import Path
 import re
 from threading import RLock
+from typing import Any
 
 from src.domain.models import ArticleTarget
 from src.services.runtime.database_write_coordinator import DatabaseWriteCoordinator
+from src.storage.dameng.mirror import (
+    DamengHistoryRecord,
+    dameng_history_from_fetch_write,
+)
 from src.storage.repositories.fetch_history_repository import (
     FetchHistoryRepository,
     FetchHistoryWrite,
@@ -27,9 +33,13 @@ class AttemptHistoryService:
         *,
         database_path: str | Path,
         write_coordinator: DatabaseWriteCoordinator | None = None,
+        metadata_mirror: Any | None = None,
     ) -> None:
         self._database_path = Path(database_path)
         self._write_coordinator = write_coordinator or DatabaseWriteCoordinator()
+        # 达梦双写器由装配层注入；None 时不产生任何额外写入。
+        self._metadata_mirror = metadata_mirror
+        self._logger = logging.getLogger("awa.dameng")
         self._recorded: dict[str, tuple[str, int]] = {}
         self._lock = RLock()
 
@@ -84,7 +94,23 @@ class AttemptHistoryService:
                 with sqlite_connection(self._database_path) as connection:
                     history_id = FetchHistoryRepository(connection).append(history)
             self._recorded[identity] = ("failed", history_id)
+            # SQLite 已提交后再双写达梦失败历史；异常只告警，不影响主链。
+            self._mirror_failure_safely(history)
             return True
+
+    def _mirror_failure_safely(self, history: FetchHistoryWrite) -> None:
+        """达梦失败历史双写；任何异常都不允许冒泡到采集主链。"""
+        if self._metadata_mirror is None:
+            return
+        try:
+            record: DamengHistoryRecord = dameng_history_from_fetch_write(history)
+            self._metadata_mirror.mirror_failure(history=record)
+        except Exception as exc:
+            self._logger.warning(
+                "达梦失败历史双写异常（不影响本地主库）：%s: %s",
+                type(exc).__name__,
+                exc,
+            )
 
 
 def redact_sensitive_text(value: object) -> str:

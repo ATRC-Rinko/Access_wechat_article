@@ -9,6 +9,7 @@ from ruamel.yaml import YAML
 from src.config.app_config import (
     AppConfig,
     CommentConfig,
+    DamengConfig,
     MitmCaptureConfig,
     OfflineCacheConfig,
     ProxyConfig,
@@ -88,6 +89,8 @@ def build_app_config(mapping: Mapping[str, Any], *, project_root: str | Path) ->
     comment = _section(data, "comment")
     offline_cache = _section(data, "offline_cache")
     runtime = _section(data, "runtime")
+    # 达梦段允许整体缺失：旧 custom.yaml 未升级时按“关闭”处理。
+    dameng = _mapping_value(data, "dameng")
     data_schema_version = _as_string(software, "data_schema_version")
     (
         article_title_poll_initial_interval_seconds,
@@ -194,6 +197,19 @@ def build_app_config(mapping: Mapping[str, Any], *, project_root: str | Path) ->
             temp_retention_days=_as_int(runtime, "temp_retention_days"),
             log_retention_days=_as_int(runtime, "log_retention_days"),
         ),
+        dameng=DamengConfig(
+            enabled=_as_bool_or_default(dameng, "enabled", False),
+            # 关闭时不要求填写连接信息，允许空值和占位端口。
+            server=_as_optional_string(dameng, "server"),
+            port=_as_int_or_default(dameng, "port", 9352),
+            user=_as_optional_string(dameng, "user"),
+            password=_as_optional_string(dameng, "password"),
+            schema=_as_optional_string(dameng, "schema") or "CMS_ODB_DEV",
+            init_schema=_as_bool_or_default(dameng, "init_schema", True),
+            connect_timeout_seconds=_as_float_or_default(
+                dameng, "connect_timeout_seconds", 5.0
+            ),
+        ),
     )
     validate_app_config(config)
     return config
@@ -223,6 +239,7 @@ def _latest_menu_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
     runtime_maintenance = _mapping_value(basic_settings, "runtime_maintenance")
     project_storage = _mapping_value(basic_settings, "project_storage")
     database_settings = _mapping_value(basic_settings, "database_settings")
+    dameng_settings = _mapping_value(basic_settings, "dameng_settings")
     basic_proxy_settings = _mapping_value(basic_settings, "proxy_settings")
     main_flow = _mapping_value(mapping, "main_flow")
     dispatch_control = _mapping_value(main_flow, "dispatch_control")
@@ -256,6 +273,20 @@ def _latest_menu_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
         database_settings,
         result.setdefault("software", {}),
         ("data_schema_version",),
+    )
+    _copy_keys(
+        dameng_settings,
+        result.setdefault("dameng", {}),
+        (
+            "enabled",
+            "server",
+            "port",
+            "user",
+            "password",
+            "schema",
+            "init_schema",
+            "connect_timeout_seconds",
+        ),
     )
 
     single_task_mitm_capture = _mapping_value(single_article_task, "mitm_capture")
@@ -492,6 +523,33 @@ def _as_bool(section: Mapping[str, Any], key: str) -> bool:
         if normalized in {"false", "no", "0", "off"}:
             return False
     raise ConfigValidationError(f"{key} 必须是布尔值")
+
+
+def _as_optional_string(section: Mapping[str, Any], key: str) -> str:
+    """读取可缺省的字符串；缺失或 null 时返回空串。"""
+    value = section.get(key)
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _as_int_or_default(section: Mapping[str, Any], key: str, default: int) -> int:
+    """读取可缺省整数；缺失时使用默认值，存在时仍做类型校验。"""
+    if key not in section or section[key] is None:
+        return default
+    return _as_int(section, key)
+
+
+def _as_float_or_default(section: Mapping[str, Any], key: str, default: float) -> float:
+    if key not in section or section[key] is None:
+        return default
+    return _as_float(section, key)
+
+
+def _as_bool_or_default(section: Mapping[str, Any], key: str, default: bool) -> bool:
+    if key not in section or section[key] is None:
+        return default
+    return _as_bool(section, key)
 
 
 def _resolve_path(section: Mapping[str, Any], key: str, project_root: Path) -> Path:

@@ -161,3 +161,24 @@ def validate_app_config(config: AppConfig) -> None:
         )
     if config.runtime.log_level not in VALID_LOG_LEVELS:
         raise ConfigValidationError("runtime.log_level 只允许 DEBUG、INFO、WARN、ERROR")
+
+    _validate_dameng_config(config)
+
+
+def _validate_dameng_config(config: AppConfig) -> None:
+    """达梦双写配置：关闭时允许空值；启用时必须能连上指定库。"""
+    dameng = config.dameng
+    if not 1 <= dameng.port <= 65535:
+        raise ConfigValidationError("dameng.port 必须在 1 到 65535 之间")
+    if dameng.connect_timeout_seconds <= 0:
+        raise ConfigValidationError("dameng.connect_timeout_seconds 必须大于 0")
+    if not dameng.enabled:
+        return
+    for field_name, value in (
+        ("dameng.server", dameng.server),
+        ("dameng.user", dameng.user),
+        ("dameng.password", dameng.password),
+        ("dameng.schema", dameng.schema),
+    ):
+        if not str(value).strip():
+            raise ConfigValidationError(f"{field_name} 在启用达梦双写时不能为空")
