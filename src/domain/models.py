@@ -1,16 +1,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from src.domain.enums import CaptureType, ProcessMessageType, ResourceType, TaskStatus
 
 
+def _parse_iso_date_or_raise(value: str) -> date:
+    """把 YYYY-MM-DD 文本解析为日期；非法格式抛出明确的 ValueError。"""
+    try:
+        return date.fromisoformat(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"日期格式无效：{value}，应为 YYYY-MM-DD") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class TaskCommand:
-    """一次文章采集任务的业务输入。"""
+    """一次文章采集任务的业务输入。
+
+    采集范围通过 ``target_success_count`` 与 ``date_filter_mode``/``title_keyword``
+    共同表达：
+
+    - 最新 N 篇：``target_success_count=N``，其余为默认值；
+    - 全部未采集：``target_success_count=0`` 且 ``skip_collected_records=True``；
+    - 指定文章：设置 ``title_keyword``（标题片段）和/或日期筛选；
+    - 同步（某日期之后，含当天）：``date_filter_mode="since"`` + ``start_date``；
+    - 旧版「起始日期（不晚于）」：``date_filter_mode="after"`` + ``start_date``。
+    """
 
     target_success_count: int
     max_attempts: int
@@ -19,6 +37,10 @@ class TaskCommand:
     skip_collected_records: bool = False
     request_interval_seconds: float = 0
     article_retry_count: int = 0
+    title_keyword: str = ""
+    date_filter_mode: str = "all"
+    start_date: str | None = None
+    end_date: str | None = None
 
     def __post_init__(self) -> None:
         if self.target_success_count < 0:
@@ -31,6 +53,19 @@ class TaskCommand:
             raise ValueError("单篇额外重试次数不能小于 0")
         if self.request_interval_seconds < 0:
             raise ValueError("请求间隔不能小于 0")
+        if self.date_filter_mode not in {"all", "range", "before", "after", "since"}:
+            raise ValueError(f"不支持的日期筛选方式：{self.date_filter_mode}")
+        if self.date_filter_mode in {"range", "after", "since"} and not self.start_date:
+            raise ValueError("当前日期筛选方式必须填写起始日期")
+        if self.date_filter_mode in {"range", "before"} and not self.end_date:
+            raise ValueError("当前日期筛选方式必须填写截止日期")
+        if (
+            self.date_filter_mode == "range"
+            and self.start_date
+            and self.end_date
+            and _parse_iso_date_or_raise(self.start_date) > _parse_iso_date_or_raise(self.end_date)
+        ):
+            raise ValueError("起始日期不能晚于截止日期")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +118,9 @@ class ArticleDetail:
     article_link: str
     article_short_link: str = ""
     ip_location: str | None = None
+    cover_image_url: str = ""
+    # 文章作者；页面未暴露作者时保持空串，不参与解析成功与否的判定。
+    author: str = ""
     audience_count: int | None = None
     read_count: int | None = None
     like_count: int | None = None

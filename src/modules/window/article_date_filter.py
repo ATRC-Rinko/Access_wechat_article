@@ -31,11 +31,11 @@ class ArticleDateFilter:
         end_date: str | date | None = None,
     ) -> ArticleDateFilter:
         normalized_mode = str(mode or "all").strip().lower()
-        if normalized_mode not in {"all", "range", "before", "after"}:
+        if normalized_mode not in {"all", "range", "before", "after", "since"}:
             raise ValueError(f"不支持的主页日期筛选方式：{mode}")
         parsed_start = _parse_iso_date(start_date)
         parsed_end = _parse_iso_date(end_date)
-        if normalized_mode in {"range", "after"} and parsed_start is None:
+        if normalized_mode in {"range", "after", "since"} and parsed_start is None:
             raise ValueError("当前日期筛选方式必须填写起始日期")
         if normalized_mode in {"range", "before"} and parsed_end is None:
             raise ValueError("当前日期筛选方式必须填写截止日期")
@@ -63,6 +63,14 @@ class ArticleDateFilter:
                 if article_date >= self.end_date
                 else DateFilterDecision.STOP
             )
+        if self.mode == "since":
+            # 同步「某日期之后（含当天）」：主页倒序遍历，遇到更早的文章即边界。
+            assert self.start_date is not None
+            return (
+                DateFilterDecision.INCLUDE
+                if article_date >= self.start_date
+                else DateFilterDecision.STOP
+            )
         assert self.start_date is not None
         return (
             DateFilterDecision.SKIP
@@ -76,6 +84,8 @@ class ArticleDateFilter:
             return f"日期范围：{self.start_date} 至 {self.end_date}（含边界）"
         if self.mode == "before":
             return f"截止日期：从当前位置至 {self.end_date}（含当天）"
+        if self.mode == "since":
+            return f"同步日期：{self.start_date} 及之后（含当天）"
         if self.mode == "after":
             return f"起始日期：从 {self.start_date} 或之前最近日期开始"
         return "不限日期"

@@ -7,6 +7,12 @@ from typing import Any, Callable, Protocol
 from src.domain.enums import ErrorCode, TaskStatus
 from src.domain.models import ArticleTarget, TaskCommand, TaskContext
 from src.domain.results import ServiceResult, TaskResult
+from src.modules.window.article_card_reader import normalize_window_text
+from src.modules.window.article_date_filter import (
+    ArticleDateFilter,
+    DateFilterDecision,
+    parse_target_published_date,
+)
 from src.modules.window.wechat_home_reader import WechatHomeInfo
 from src.modules.window.window_models import WindowInfo
 from src.services.capture.attempt_history_service import AttemptHistoryService
@@ -164,6 +170,14 @@ class ArticleCaptureService:
             home_info = self._home_reader.read(home_window)
             _runtime_call(runtime_state, "set_account_name", home_info.account_name)
             cursor = self._cursor_factory(home_window, home_info.account_name)
+            title_keyword = normalize_window_text(command.title_keyword)
+            date_filter = ArticleDateFilter.create(
+                mode=command.date_filter_mode,
+                start_date=command.start_date,
+                end_date=command.end_date,
+            )
+            # 加载即按标题/日期条件筛选：无标题关键字且“全部日期”时不做任何过滤。
+            filter_active = bool(title_keyword) or date_filter.mode != "all"
 
             while traverse_all or processed_targets < command.target_success_count:
                 if _is_cancelled(context.cancel_token):
@@ -172,7 +186,15 @@ class ArticleCaptureService:
                     final_message = "文章采集已取消"
                     break
                 _runtime_action(runtime_state, "识别文章卡片")
-                target = cursor.next_candidate(home_window)
+                target = self._next_matching_candidate(
+                    cursor=cursor,
+                    home_window=home_window,
+                    title_keyword=title_keyword,
+                    date_filter=date_filter,
+                    filter_active=filter_active,
+                    cancel_token=context.cancel_token,
+                    runtime_state=runtime_state,
+                )
                 if target is None:
                     if skipped > 0 and processed_targets == 0:
                         final_status = TaskStatus.SUCCESS
@@ -180,6 +202,10 @@ class ArticleCaptureService:
                             "当前主页没有更多未采集文章，"
                             f"已跳过 {skipped} 篇已采集记录"
                         )
+                    elif filter_active and processed_targets == 0:
+                        final_status = TaskStatus.FAILED
+                        final_error = ErrorCode.CAPTURE_EMPTY
+                        final_message = "当前主页没有符合标题/日期条件的文章"
                     elif traverse_all:
                         final_status = TaskStatus.SUCCESS
                         final_message = "已遍历当前主页全部可见文章"
@@ -644,6 +670,44 @@ class ArticleCaptureService:
                 if not str(getattr(outcome, "article_key", "")):
                     _runtime_error(runtime_state, message)
 
+    def _next_matching_candidate(
+        self,
+        *,
+        cursor: Any,
+        home_window: WindowInfo,
+        title_keyword: str,
+        date_filter: ArticleDateFilter,
+        filter_active: bool,
+        cancel_token: Any = None,
+        runtime_state: Any | None = None,
+    ) -> ArticleTarget | None:
+        """取下一个同时满足标题/日期条件的候选文章。
+
+        主页按发布日期倒序排列：遇到早于起始日期的文章即视为边界的 STOP，
+        因为后续文章只会更旧。被过滤掉的候选标记为已处理，避免反复读取。
+        过滤判断本身委托给纯函数 ``select_matching_target``，便于单测。
+        """
+        while True:
+            if _is_cancelled(cancel_token):
+                return None
+            target = cursor.next_candidate(home_window)
+            if target is None:
+                return None
+            if not filter_active:
+                return target
+            decision, title_matched = select_matching_target(
+                target,
+                title_keyword=title_keyword,
+                date_filter=date_filter,
+            )
+            if decision is DateFilterDecision.STOP:
+                _runtime_action(runtime_state, "已到达日期边界")
+                return None
+            if decision is not DateFilterDecision.INCLUDE or not title_matched:
+                cursor.mark_processed(target)
+                continue
+            return target
+
     @staticmethod
     def _record_failure_safely(**kwargs: Any) -> None:
         history = kwargs.pop("history")
@@ -694,6 +758,31 @@ class ArticleCaptureService:
             message=message,
             warnings=tuple(warnings),
         )
+
+
+def select_matching_target(
+    target: ArticleTarget,
+    *,
+    title_keyword: str,
+    date_filter: ArticleDateFilter,
+) -> tuple[DateFilterDecision, bool]:
+    """纯函数：判断单个候选是否满足标题与日期条件。
+
+    返回值 ``(日期决策, 标题是否匹配)``：
+
+    - 日期决策为 ``STOP`` 表示已到日期边界，调用方应停止遍历；
+    - 日期决策为 ``SKIP`` 或标题不匹配表示该候选应跳过（标记已处理）。
+
+    该函数只读取目标字段，不做任何 UI 操作，便于脱离微信环境做单元测试。
+    ``ArticleCaptureService._next_matching_candidate`` 复用同样语义。
+    """
+    article_date = parse_target_published_date(target)
+    decision = date_filter.decide(article_date)
+    if decision is not DateFilterDecision.INCLUDE:
+        return decision, False
+    if title_keyword and title_keyword not in normalize_window_text(target.title):
+        return DateFilterDecision.INCLUDE, False
+    return DateFilterDecision.INCLUDE, True
 
 
 def _is_cancelled(token: Any) -> bool:
